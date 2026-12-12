@@ -7,7 +7,8 @@ mkdir -p "$output/ModuleCache"
 swiftc -swift-version 6 -warnings-as-errors -parse-as-library \
     -module-cache-path "$output/ModuleCache" \
     -Xcc "-fmodules-cache-path=$output/ModuleCache" \
-    Sources/Obsidian/ObsidianFolderConnection.swift Sources/Sections/Workouts/WorkoutJournal.swift Tests/JournalChecks.swift -o "$output/JournalChecks"
+    Sources/Obsidian/ObsidianFolderConnection.swift Sources/Sections/Workouts/WorkoutJournal.swift \
+    Sources/Sections/Workouts/WorkoutForm.swift Tests/JournalChecks.swift -o "$output/JournalChecks"
 workout_status=0
 "$output/JournalChecks" "$@" || workout_status=$?
 

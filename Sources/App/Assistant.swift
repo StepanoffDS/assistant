@@ -5,10 +5,11 @@ import SwiftUI
 struct Assistant {
     @MainActor static func main() {
         let application = NSApplication.shared
+        let pomodoro = PomodoroSection()
         let controller = AssistantController(sections: [
             WorkoutSection(connection: WorkoutJournal.folderConnection()),
-            PomodoroSection()
-        ])
+            pomodoro
+        ], initialSectionID: pomodoro.id)
         application.delegate = controller
         application.run()
         withExtendedLifetime(controller) {}
@@ -20,7 +21,7 @@ final class AssistantController: NSObject, NSApplicationDelegate, NSWindowDelega
     private let windowBounds = NSRect(x: 0, y: 0, width: 408, height: 370)
     private let windowStyle: NSWindow.StyleMask = [.titled, .closable]
     private let sections: [any AssistantSection]
-    private var sectionIndex = 0
+    private var sectionIndex: Int
     private var section: any AssistantSection { sections[sectionIndex] }
     private var statusItem: NSStatusItem?
     private var panel: NSPanel?
@@ -30,10 +31,13 @@ final class AssistantController: NSObject, NSApplicationDelegate, NSWindowDelega
     private var outsideMonitor: Any?
     private var outsideCheck: Task<Void, Never>?
 
-    init(sections: [any AssistantSection]) {
-        precondition(!sections.isEmpty)
+    init(sections: [any AssistantSection], initialSectionID: String) {
         precondition(Set(sections.map(\.id)).count == sections.count)
+        guard let sectionIndex = sections.firstIndex(where: { $0.id == initialSectionID }) else {
+            preconditionFailure("The initial section must be registered.")
+        }
         self.sections = sections
+        self.sectionIndex = sectionIndex
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {

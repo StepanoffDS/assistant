@@ -21,6 +21,7 @@ struct WorkoutDraft: Equatable {
 
 struct WorkoutSnapshot {
     let fields: [String: String]
+    var isNewMonth = false
 
     var types: [WorkoutType] {
         WorkoutType.allCases.filter { Self.isMark(fields[$0.rawValue]) }
@@ -58,7 +59,7 @@ enum JournalError: LocalizedError {
         case .unsafePath: "Папка или заметка журнала открывается через символическую ссылку."
         case .unavailableFolder: "Выберите доступную папку Workouts, в которой есть 📓 Journal."
         case .unreadable: "Не удалось прочитать заметку в UTF-8. Проверьте доступ и формат файла."
-        case .missingMonth(let month): "В журнале нет заметки за \(month). Создайте её в выбранной папке и перечитайте."
+        case .missingMonth(let month): "Заметка за \(month) исчезла из журнала. Перечитайте запись перед сохранением."
         case .invalidMonth(let month): "Свойство month в заметке должно содержать \(month)."
         case .invalidTable: "Не удалось однозначно определить таблицу тренировок или её колонки."
         case .missingDate(let day): "В таблице нет строки за \(day)."
@@ -109,7 +110,12 @@ struct WorkoutJournal {
 
     func snapshot(for date: Date) throws -> WorkoutSnapshot {
         let day = Self.dayID(date)
-        return try read(day: day).snapshot
+        let file = try file(for: day)
+        guard try monthExists(at: file) else {
+            let fields = Dictionary(uniqueKeysWithValues: MonthNote.editableColumns.map { ($0, "") })
+            return WorkoutSnapshot(fields: fields, isNewMonth: true)
+        }
+        return try read(file, day: day).snapshot
     }
 
     func save(_ draft: WorkoutDraft, for date: Date, replacing original: WorkoutSnapshot) throws -> WorkoutSnapshot {
@@ -120,29 +126,43 @@ struct WorkoutJournal {
         })
         fields["Растяжка"] = draft.stretching ? "+" : ""
         fields["Оценка"] = String(rating)
-        return try write(fields, day: Self.dayID(date), replacing: original)
+        return try write(fields, date: date, replacing: original, createMonth: original.isNewMonth)
     }
 
     func clear(date: Date, replacing original: WorkoutSnapshot) throws -> WorkoutSnapshot {
         let fields = Dictionary(uniqueKeysWithValues: MonthNote.editableColumns.map { ($0, "") })
-        return try write(fields, day: Self.dayID(date), replacing: original)
+        return try write(fields, date: date, replacing: original, createMonth: false)
     }
 
     private func file(for day: String) throws -> URL {
         let base = try Self.checkedRoot(root)
         let year = String(day.prefix(4))
         let month = String(day.prefix(7))
-        let file = base.appending(path: "📓 Journal").appending(path: year).appending(path: "\(month).md")
-        guard file.resolvingSymlinksInPath().path == file.path else { throw JournalError.unsafePath }
-        guard FileManager.default.fileExists(atPath: file.path) else { throw JournalError.missingMonth(month) }
-        guard (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
-            throw JournalError.unreadable
+        let folder = base.appending(path: "📓 Journal").appending(path: year, directoryHint: .isDirectory)
+        let file = folder.appending(path: "\(month).md", directoryHint: .notDirectory)
+        guard folder.resolvingSymlinksInPath().path == folder.path,
+              file.resolvingSymlinksInPath().path == file.path else { throw JournalError.unsafePath }
+        if let type = try itemType(at: folder), type != .typeDirectory {
+            throw JournalError.unsafePath
         }
         return file
     }
 
-    private func read(day: String) throws -> MonthNote {
-        try read(file(for: day), day: day)
+    private func itemType(at url: URL) throws -> FileAttributeType? {
+        do {
+            return try FileManager.default.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType
+        } catch let error as CocoaError where [.fileNoSuchFile, .fileReadNoSuchFile].contains(error.code) {
+            return nil
+        } catch {
+            throw JournalError.unreadable
+        }
+    }
+
+    private func monthExists(at file: URL) throws -> Bool {
+        guard let type = try itemType(at: file) else { return false }
+        if type == .typeSymbolicLink { throw JournalError.unsafePath }
+        guard type == .typeRegular else { throw JournalError.unreadable }
+        return true
     }
 
     private func read(_ file: URL, day: String) throws -> MonthNote {
@@ -152,8 +172,24 @@ struct WorkoutJournal {
         return try MonthNote(source, day: day)
     }
 
-    private func write(_ fields: [String: String], day: String, replacing original: WorkoutSnapshot) throws -> WorkoutSnapshot {
+    private func write(_ fields: [String: String], date: Date, replacing original: WorkoutSnapshot,
+                       createMonth: Bool) throws -> WorkoutSnapshot {
+        let day = Self.dayID(date)
         let file = try file(for: day)
+        let folder = file.deletingLastPathComponent()
+        let missing = JournalError.missingMonth(String(day.prefix(7)))
+        if try !monthExists(at: file) {
+            guard createMonth else { throw missing }
+            if try itemType(at: folder) == nil {
+                do {
+                    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+                } catch let error as CocoaError where error.code == .fileWriteFileExists {
+                    // A concurrent writer created the folder. Validate its type during coordination.
+                } catch {
+                    throw JournalError.writeFailed
+                }
+            }
+        }
         let coordinator = NSFileCoordinator(filePresenter: nil)
         var coordinationError: NSError?
         var result: Result<WorkoutSnapshot, Error>?
@@ -162,11 +198,19 @@ struct WorkoutJournal {
                 guard try self.file(for: day).path == coordinatedFile.standardizedFileURL.path else {
                     throw JournalError.unsafePath
                 }
-                let current = try read(coordinatedFile, day: day)
+                let exists = try monthExists(at: coordinatedFile)
+                guard exists || createMonth else { throw missing }
+                let current = try exists ? read(coordinatedFile, day: day) : MonthNote.newMonth(for: date, day: day)
                 guard current.snapshot.fields == original.fields else { throw JournalError.conflict }
-                let updated = current.replacingCells(with: fields)
+                let updated = Data(current.replacingCells(with: fields).utf8)
                 do {
-                    try Data(updated.utf8).write(to: coordinatedFile, options: .atomic)
+                    if exists {
+                        try updated.write(to: coordinatedFile, options: .atomic)
+                    } else {
+                        try create(updated, at: coordinatedFile)
+                    }
+                } catch let error as CocoaError where !exists && error.code == .fileWriteFileExists {
+                    throw JournalError.conflict
                 } catch {
                     throw JournalError.writeFailed
                 }
@@ -175,6 +219,14 @@ struct WorkoutJournal {
         }
         guard let result, coordinationError == nil else { throw JournalError.writeFailed }
         return try result.get()
+    }
+
+    private func create(_ data: Data, at file: URL) throws {
+        let staging = file.deletingLastPathComponent().appending(path: ".assistant-\(UUID()).tmp")
+        defer { try? FileManager.default.removeItem(at: staging) }
+        try data.write(to: staging, options: .withoutOverwriting)
+        // Publish the complete note without replacing a file created concurrently.
+        try FileManager.default.linkItem(at: staging, to: file)
     }
 }
 
@@ -185,6 +237,42 @@ private struct MonthNote {
     let source: String
     let cells: [String: Substring]
     let snapshot: WorkoutSnapshot
+
+    static func newMonth(for date: Date, day: String) throws -> MonthNote {
+        let calendar = WorkoutJournal.calendar
+        guard let days = calendar.range(of: .day, in: .month, for: date),
+              let first = calendar.dateInterval(of: .month, for: date)?.start else {
+            throw JournalError.writeFailed
+        }
+        let month = String(day.prefix(7))
+        let year = day.prefix(4)
+        let title = DateFormatter()
+        title.locale = Locale(identifier: "ru_RU")
+        title.calendar = calendar
+        title.timeZone = calendar.timeZone
+        title.dateFormat = "LLLL yyyy"
+        let weekdays = ["Вс", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб"]
+        let empty = Array(repeating: "", count: editableColumns.count)
+        let rows = try days.map { number in
+            guard let date = calendar.date(byAdding: .day, value: number - days.lowerBound, to: first) else {
+                throw JournalError.writeFailed
+            }
+            let weekday = weekdays[calendar.component(.weekday, from: date) - 1]
+            return tableRow([WorkoutJournal.dayID(date), weekday] + empty)
+        }
+        let header = [
+            "---", "month: \(month)", "tags: [month]", "---", "",
+            "# \(title.string(from: date).capitalized)", "", "Год: [\(year)](\(year).md)", "",
+            "Отметьте тренировку и растяжку знаком `+`. Оцените тренировку от 1 до 10.", "",
+            tableRow(requiredColumns), tableRow(Array(repeating: "---", count: requiredColumns.count))
+        ]
+        let source = (header + rows + ["", "## Заметки и выводы", ""]).joined(separator: "\n")
+        return try MonthNote(source, day: day)
+    }
+
+    private static func tableRow(_ columns: [String]) -> String {
+        "| " + columns.joined(separator: " | ") + " |"
+    }
 
     init(_ source: String, day: String) throws {
         let month = String(day.prefix(7))

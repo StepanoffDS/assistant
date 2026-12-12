@@ -5,6 +5,7 @@ struct JournalChecks {
     private static let columns = ["Оценка", "Дата", "Растяжка", "Домашняя", "Бег",
                                   "Борьба", "Ударка", "День", "Лыжи", "Спарринг"]
 
+    @MainActor
     static func main() throws {
         let directory = FileManager.default.temporaryDirectory
             .appending(path: "Assistant-\(UUID())").resolvingSymlinksInPath()
@@ -12,6 +13,10 @@ struct JournalChecks {
         defer { try? FileManager.default.removeItem(at: directory) }
         try fixtures(at: directory)
         print("Проверки Markdown прошли")
+        try createMonths(at: directory.appending(path: "New Months Workouts"))
+        print("Проверки создания месяцев тренировок прошли")
+        try saveFirstWorkoutFromForm(at: directory.appending(path: "Workout Form"))
+        print("Первое сохранение через форму прошло")
         try folderConnection(at: directory)
         print("Проверки выбора и восстановления папки прошли")
 
@@ -127,12 +132,63 @@ struct JournalChecks {
         try place(note("2024-03", rows: [target]), month: "2024-02", at: root)
         try fails(with: .invalidMonth("2024-02")) { try journal.snapshot(for: selected) }
         try FileManager.default.removeItem(at: file)
-        try fails(with: .missingMonth("2024-02")) { try journal.snapshot(for: selected) }
+        try fails(with: .missingMonth("2024-02")) {
+            try journal.save(WorkoutDraft(stretching: true, rating: 7), for: selected, replacing: incompatible)
+        }
         let otherFile = root.appending(path: "other.md")
         try Data(historicalText.utf8).write(to: otherFile)
         try FileManager.default.createSymbolicLink(at: file, withDestinationURL: otherFile)
         try fails(with: .unsafePath) { try journal.snapshot(for: selected) }
         try check(Data(contentsOf: otherFile) == Data(historicalText.utf8), "Цель ссылки сохранилась")
+    }
+
+    private static func createMonths(at root: URL) throws {
+        let folder = root.appending(path: "📓 Journal")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let journal = WorkoutJournal(root: root)
+        let workout = WorkoutDraft(type: .wrestling, stretching: true, rating: 8)
+        for (id, days, weekday) in [
+            ("2023-12-31", 31, "Вс"), ("2024-01-31", 31, "Ср"), ("2024-02-29", 29, "Чт"),
+            ("2024-04-30", 30, "Вт"), ("2025-02-28", 28, "Пт")
+        ] {
+            let month = String(id.prefix(7))
+            let lastDate = try date(id)
+            let firstDate = try date("\(month)-01")
+            let file = monthFile(month, at: root)
+            let initial = try journal.snapshot(for: lastDate)
+            let firstDay = try journal.snapshot(for: firstDate)
+            try check(initial.isNewMonth && !initial.hasValues, "Отсутствующий месяц открывается пустым")
+            try fails(with: .missingRating) {
+                try journal.save(WorkoutDraft(stretching: true), for: lastDate, replacing: initial)
+            }
+            try fails(with: .missingMonth(month)) { try journal.clear(date: lastDate, replacing: initial) }
+            try check(!FileManager.default.fileExists(atPath: file.path), "Чтение и невалидная запись не создали файл")
+
+            let saved = try journal.save(workout, for: lastDate, replacing: initial)
+            try check(saved.draft == workout && !saved.isNewMonth, "Первое сохранение возвращает записанные данные")
+            let created = String(decoding: try Data(contentsOf: file), as: UTF8.self)
+            try check(created.contains("month: \(month)\ntags: [month]"), "Свойства месячной заметки")
+            try check(created.split(separator: "\n").filter { $0.hasPrefix("| \(month)-") }.count == days,
+                      "На каждый день месяца создана строка")
+            try check(created.contains("| \(id) | \(weekday) |"), "День недели рассчитан верно")
+            try fails(with: .conflict) { try journal.save(workout, for: lastDate, replacing: initial) }
+
+            let next = WorkoutDraft(type: .running, rating: 6)
+            try check(!journal.snapshot(for: firstDate).hasValues, "Соседние дни пусты")
+            _ = try journal.save(next, for: firstDate, replacing: firstDay)
+            try check(journal.snapshot(for: lastDate).draft == workout && journal.snapshot(for: firstDate).draft == next,
+                      "Запись другого дня сохранила обе тренировки")
+        }
+
+        let outside = root.appending(path: "Outside")
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: false)
+        let year = folder.appending(path: "2026")
+        let selected = try date("2026-01-01")
+        let initial = try journal.snapshot(for: selected)
+        try FileManager.default.createSymbolicLink(at: year, withDestinationURL: outside)
+        try fails(with: .unsafePath) { try journal.save(workout, for: selected, replacing: initial) }
+        try check(FileManager.default.contentsOfDirectory(atPath: outside.path).isEmpty,
+                  "Создание месяца не записывает по символической ссылке")
     }
 
     private static func checkCopiedJournal(at root: URL, day: String) throws {
@@ -154,6 +210,30 @@ struct JournalChecks {
             String(decoding: old, as: UTF8.self).hasPrefix("| \(day) |")
                 && String(decoding: new, as: UTF8.self).hasPrefix("| \(day) |")
         }, "Изменена строка выбранного дня")
+    }
+
+    @MainActor
+    private static func saveFirstWorkoutFromForm(at root: URL) throws {
+        let suite = "local.assistant.tests.\(UUID())"
+        guard let defaults = UserDefaults(suiteName: suite) else {
+            throw CheckError.failure("Не удалось создать временные настройки формы")
+        }
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let folder = root.appending(path: "📓 Journal")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let form = WorkoutForm(connection: WorkoutJournal.folderConnection(defaults: defaults, testCopy: nil))
+        form.connect(root)
+        form.load(try date("2024-02-29"))
+        try check(form.snapshot?.isNewMonth == true && form.error == nil, "Форма доступна для нового месяца")
+        form.edit(\.stretching, true)
+        form.discard()
+        let file = monthFile("2024-02", at: root)
+        try check(!form.isDirty && !FileManager.default.fileExists(atPath: file.path), "Отмена не создаёт заметку")
+        form.edit(\.stretching, true)
+        form.edit(\.rating, 8)
+        try check(form.save() && form.saved, "Форма сохранила первую тренировку")
+        form.load(try date("2024-02-29"))
+        try check(form.draft == WorkoutDraft(stretching: true, rating: 8), "Форма перечитала первую тренировку")
     }
 
     private static func note(_ month: String, rows: [String], ending: String = "\n") -> String {
