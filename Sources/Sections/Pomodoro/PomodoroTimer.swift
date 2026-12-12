@@ -73,6 +73,11 @@ struct PomodoroInterval: Codable, Equatable {
     let seconds: Int
 }
 
+struct PomodoroMenuBarTimer: Equatable {
+    let kind: PomodoroInterval.Kind
+    let minutes: Int
+}
+
 struct PomodoroState: Codable, Equatable {
     var settings = PomodoroSettings()
     private(set) var interval: PomodoroInterval?
@@ -121,6 +126,13 @@ struct PomodoroState: Codable, Equatable {
     func remaining(at now: Date) -> Int {
         guard let interval else { return (breakAvailable ? settings.breakMinutes : settings.workMinutes) * 60 }
         return Self.wholeSeconds(ceil(interval.deadline.timeIntervalSince(now)), limit: interval.seconds)
+    }
+
+    func menuBarTimer(at now: Date) -> PomodoroMenuBarTimer? {
+        guard let interval else { return nil }
+        let seconds = remaining(at: now)
+        guard seconds > 0 else { return nil }
+        return PomodoroMenuBarTimer(kind: interval.kind, minutes: (seconds - 1) / 60 + 1)
     }
 
     static func displayTime(_ seconds: Int) -> String {

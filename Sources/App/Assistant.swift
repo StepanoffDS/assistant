@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 @main
@@ -9,7 +10,7 @@ struct Assistant {
         let controller = AssistantController(sections: [
             WorkoutSection(connection: WorkoutJournal.folderConnection()),
             pomodoro
-        ], initialSectionID: pomodoro.id)
+        ], pomodoro: pomodoro)
         application.delegate = controller
         application.run()
         withExtendedLifetime(controller) {}
@@ -21,9 +22,11 @@ final class AssistantController: NSObject, NSApplicationDelegate, NSWindowDelega
     private let windowBounds = NSRect(x: 0, y: 0, width: 408, height: 370)
     private let windowStyle: NSWindow.StyleMask = [.titled, .closable]
     private let sections: [any AssistantSection]
+    private let pomodoro: PomodoroSection
     private var sectionIndex: Int
     private var section: any AssistantSection { sections[sectionIndex] }
     private var statusItem: NSStatusItem?
+    private var statusObservation: AnyCancellable?
     private var panel: NSPanel?
     private var window: NSWindow?
     private var activeWindow: NSWindow?
@@ -31,28 +34,58 @@ final class AssistantController: NSObject, NSApplicationDelegate, NSWindowDelega
     private var outsideMonitor: Any?
     private var outsideCheck: Task<Void, Never>?
 
-    init(sections: [any AssistantSection], initialSectionID: String) {
+    init(sections: [any AssistantSection], pomodoro: PomodoroSection) {
         precondition(Set(sections.map(\.id)).count == sections.count)
-        guard let sectionIndex = sections.firstIndex(where: { $0.id == initialSectionID }) else {
+        guard let sectionIndex = sections.firstIndex(where: { $0.id == pomodoro.id }) else {
             preconditionFailure("The initial section must be registered.")
         }
         self.sections = sections
+        self.pomodoro = pomodoro
         self.sectionIndex = sectionIndex
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let button = item.button {
-            button.image = NSImage(systemSymbolName: "star.circle.fill", accessibilityDescription: "Assistant")
-            button.toolTip = "Assistant"
+            button.imagePosition = .imageLeading
             button.target = self
             button.action = #selector(togglePanel)
         }
         statusItem = item
+        statusObservation = pomodoro.$state.combineLatest(pomodoro.$now)
+            .map { state, now in state.menuBarTimer(at: now) }
+            .removeDuplicates()
+            .sink { [weak self] timer in self?.updateStatusItem(timer) }
         outsideMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) {
             [weak self] _ in
             self?.scheduleOutsideClose()
         }
+    }
+
+    private func updateStatusItem(_ timer: PomodoroMenuBarTimer?) {
+        guard let item = statusItem, let button = item.button else { return }
+        guard let timer else {
+            button.title = ""
+            button.image = NSImage(systemSymbolName: "star.circle.fill", accessibilityDescription: nil)
+            button.toolTip = "Assistant"
+            button.setAccessibilityLabel("Assistant")
+            item.length = NSStatusItem.squareLength
+            return
+        }
+
+        let isBreak = timer.kind == .rest
+        let phase = isBreak ? "Перерыв" : "Фокус"
+        let color: NSColor = isBreak ? .systemGreen : .systemRed
+        let symbol = NSImage(systemSymbolName: isBreak ? "cup.and.saucer.fill" : "timer",
+                             accessibilityDescription: nil)
+        let image = symbol?.withSymbolConfiguration(.init(paletteColors: [color]))
+        image?.isTemplate = false
+        button.image = image ?? symbol
+        button.title = "\(timer.minutes) мин"
+        let description = "Assistant — \(phase), осталось \(button.title)"
+        button.toolTip = description
+        button.setAccessibilityLabel(description)
+        item.length = NSStatusItem.variableLength
     }
 
     func applicationWillTerminate(_ notification: Notification) {

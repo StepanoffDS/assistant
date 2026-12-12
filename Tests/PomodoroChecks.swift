@@ -26,8 +26,31 @@ struct PomodoroChecks {
         print("AT-P07 прошёл")
         try shortBreak(in: temp)
         print("AT-P08 прошёл")
+        try menuBarTimer()
+        print("Индикация таймера в строке меню прошла проверку")
         try independentConnections(in: temp)
         print("Подключения «Тренировок» и «Помодоро» независимы")
+    }
+
+    static func menuBarTimer() throws {
+        var state = PomodoroState()
+        try check(state.menuBarTimer(at: start) == nil, "До старта индикации нет")
+        state.start(.work, at: start)
+        try check(state.menuBarTimer(at: start.addingTimeInterval(59.9)) == .init(kind: .work, minutes: 25),
+                  "Неполная минута округляется вверх")
+        try check(state.menuBarTimer(at: start.addingTimeInterval(60)) == .init(kind: .work, minutes: 24),
+                  "На границе минуты значение обновляется")
+        let deadline = start.addingTimeInterval(1500)
+        try check(state.menuBarTimer(at: deadline.addingTimeInterval(-0.1)) == .init(kind: .work, minutes: 1),
+                  "До окончания показывается одна минута")
+        try check(state.menuBarTimer(at: deadline) == nil, "Истёкший интервал скрывается")
+        state.settle(at: deadline, destination: nil)
+        try check(state.menuBarTimer(at: deadline) == nil, "Ожидание перерыва не отображается")
+        state.start(.rest, at: deadline)
+        try check(state.menuBarTimer(at: deadline) == .init(kind: .rest, minutes: 5),
+                  "Запущенный перерыв отображается отдельно")
+        state.settle(at: deadline.addingTimeInterval(1), endEarly: true, destination: nil)
+        try check(state.menuBarTimer(at: deadline.addingTimeInterval(1)) == nil, "Раннее завершение скрывает таймер")
     }
 
     static func settings() throws {
